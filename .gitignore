@@ -5,3 +5,18 @@ __pycache__/
 # Logs & temp
 *.log
 output/
+# Build, graphify, and test caches
+graphify-out/
+build/
+dist/
+installer_output/
+.pytest_cache/
+
+# Internal agent, local DB/env, and graphify artifacts
+AGENT.md
+UPDATES_LOG_AR.md
+*.sqlite
+*.sqlite3
+*.db
+.env
+*.env
