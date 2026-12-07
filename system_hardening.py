@@ -65,6 +65,12 @@ def evaluate_defense_posture(details: Dict[str, Any]) -> Dict[str, Any]:
         recommendations.append("Enable LSASS Protected Process Light (RunAsPPL=1) to mitigate credential dumping.")
     if details.get("WDigestUseLogonCredential") in (1, True):
         recommendations.append("Disable WDigest cleartext logon credential caching (UseLogonCredential=0).")
+    if details.get("TamperProtection") is False:
+        recommendations.append("Enable Microsoft Defender Tamper Protection (IsTamperProtected) against security tampering.")
+    if details.get("PowerShellScriptBlockLogging") is False:
+        recommendations.append("Enable PowerShell Script Block Logging (Event ID 4104) for command forensics visibility.")
+    if details.get("Smb1Enabled") is True:
+        recommendations.append("Disable legacy SMBv1 protocol (Set-SmbServerConfiguration -EnableSMB1Protocol $false) to mitigate EternalBlue-class lateral movement.")
 
     return {
         "audit_status": "ok",
@@ -97,6 +103,10 @@ def _unavailable_defense_report(reason: str) -> Dict[str, Any]:
 
 def audit_host_defense(timeout: int = 15, runner=None) -> Dict[str, Any]:
     """Audits Windows Defender and Firewall defense states (read-only)."""
+    try:
+        safe_timeout = max(1, min(int(timeout), 120))
+    except (TypeError, ValueError, OverflowError):
+        safe_timeout = 15
     ps_cmd = """
     $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
     $mpPref = Get-MpPreference -ErrorAction SilentlyContinue
@@ -104,10 +114,13 @@ def audit_host_defense(timeout: int = 15, runner=None) -> Dict[str, Any]:
     $uacKey = Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name EnableLUA -ErrorAction SilentlyContinue
     $lsaKey = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa' -Name RunAsPPL -ErrorAction SilentlyContinue
     $wdigestKey = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\SecurityProviders\\WDigest' -Name UseLogonCredential -ErrorAction SilentlyContinue
+    $psLogKey = Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging' -Name EnableScriptBlockLogging -ErrorAction SilentlyContinue
+    $smbCfg = Get-SmbServerConfiguration -ErrorAction SilentlyContinue
 
     [PSCustomObject]@{
         AntivirusEnabled = if ($defender) { [bool]$defender.AntivirusEnabled } else { $null }
         RealTimeProtection = if ($defender) { [bool]$defender.RealTimeProtectionEnabled } else { $null }
+        TamperProtection = if ($defender -and $null -ne $defender.IsTamperProtected) { [bool]$defender.IsTamperProtected } else { $null }
         SignatureAgeDays = if ($defender) { $defender.AntivirusSignatureAge } else { $null }
         FirewallDomain = if ($firewall) { [bool](($firewall | Where-Object { $_.Name -eq 'Domain' }).Enabled) } else { $null }
         FirewallPrivate = if ($firewall) { [bool](($firewall | Where-Object { $_.Name -eq 'Private' }).Enabled) } else { $null }
@@ -116,6 +129,8 @@ def audit_host_defense(timeout: int = 15, runner=None) -> Dict[str, Any]:
         ControlledFolderAccess = if ($mpPref -and $null -ne $mpPref.EnableControlledFolderAccess) { [bool]($mpPref.EnableControlledFolderAccess -eq 1) } else { $null }
         LsaRunAsPPL = if ($null -ne $lsaKey -and $null -ne $lsaKey.RunAsPPL) { [bool]($lsaKey.RunAsPPL -ge 1) } else { $null }
         WDigestUseLogonCredential = if ($null -ne $wdigestKey -and $null -ne $wdigestKey.UseLogonCredential) { [int]$wdigestKey.UseLogonCredential } else { $null }
+        PowerShellScriptBlockLogging = if ($null -ne $psLogKey -and $null -ne $psLogKey.EnableScriptBlockLogging) { [bool]($psLogKey.EnableScriptBlockLogging -eq 1) } else { $null }
+        Smb1Enabled = if ($smbCfg -and $null -ne $smbCfg.EnableSMB1Protocol) { [bool]$smbCfg.EnableSMB1Protocol } else { $null }
     } | ConvertTo-Json -Compress
     """
     exec_fn = runner or subprocess.check_output
@@ -126,7 +141,7 @@ def audit_host_defense(timeout: int = 15, runner=None) -> Dict[str, Any]:
             encoding="utf-8",
             errors="replace",
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
+            timeout=safe_timeout,
         )
         if not out or not out.strip():
             return _unavailable_defense_report("Empty defense telemetry response from PowerShell.")

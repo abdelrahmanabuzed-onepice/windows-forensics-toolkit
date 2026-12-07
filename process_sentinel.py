@@ -26,14 +26,16 @@ SUSPICIOUS_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("script_proxy_lolbin", re.compile(r"(?i)\b(?:regsvr32(?:\.exe)?\s+.*(?:/i:|-i:)|(?:wscript|cscript)(?:\.exe)?\s+|msbuild(?:\.exe)?\s+|msiexec(?:\.exe)?\s+.*https?:)")),
     ("execution_lolbin_wrapper", re.compile(r"(?i)\b(?:forfiles(?:\.exe)?\s+.*\/c\s+|pcalua(?:\.exe)?\s+-a\b|installutil(?:\.exe)?\s+.*\/logfile|odbcconf(?:\.exe)?\s+.*regsvr|cmstp(?:\.exe)?\s+/s\b|wmic(?:\.exe)?\s+process\s+call\s+create)")),
     ("persistence_command", re.compile(r"(?i)\b(?:schtasks(?:\.exe)?\s+.*\/create|reg(?:\.exe)?\s+add\s+[^\r\n]*\\(?:Run|RunOnce)\b)")),
-    ("defender_tamper", re.compile(r"(?i)\b(?:Set-MpPreference\s+.*-DisableRealtimeMonitoring|Add-MpPreference\s+.*-Exclusion(?:Path|Process)|vssadmin(?:\.exe)?\s+delete\s+shadows|wbadmin(?:\.exe)?\s+delete\s+catalog|bcdedit(?:\.exe)?\s+.*recoveryenabled\s+no)")),
-    ("lolbin_script_loader", re.compile(r"(?i)(?:ms-appinstaller:|ms-msdt:|\b(?:hh(?:\.exe)?\s+https?:|certreq(?:\.exe)?\s+.*-post|finger(?:\.exe)?\s+|conhost(?:\.exe)?\s+--headless))")),
-    ("suspicious_staging_path", re.compile(r"(?i)(?:\\Users\\Public\\|\\AppData\\Local\\Temp\\|\\ProgramData\\|%TEMP%\\|%LOCALAPPDATA%\\)")),
-    ("lsass_credential_dump", re.compile(r"(?i)(?:procdump(?:64)?(?:\.exe)?\b.*\blsass|rundll32(?:\.exe)?\b.*comsvcs\.dll.*minidump|sekurlsa::|\bmimikatz\b|reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b)")),
+    ("defender_tamper", re.compile(r"(?i)\b(?:Set-MpPreference\s+.*-DisableRealtimeMonitoring|Add-MpPreference\s+.*-Exclusion(?:Path|Process)|vssadmin(?:\.exe)?\s+delete\s+shadows|wbadmin(?:\.exe)?\s+delete\s+catalog|bcdedit(?:\.exe)?\s+.*recoveryenabled\s+no|wevtutil(?:\.exe)?\s+(?:cl|clear-log)\b|Clear-EventLog\b|netsh(?:\.exe)?\s+advfirewall\s+set\s+.*state\s+off)")),
+    ("wmi_persistence", re.compile(r"(?i)\b(?:__EventFilter|CommandLineEventConsumer|ActiveScriptEventConsumer|__FilterToConsumerBinding)\b")),
+    ("lolbin_script_loader", re.compile(r"(?i)(?:ms-appinstaller:|ms-msdt:|search-ms:|\b(?:hh(?:\.exe)?\s+https?:|certreq(?:\.exe)?\s+.*-post|finger(?:\.exe)?\s+|conhost(?:\.exe)?\s+--headless))")),
+    ("suspicious_staging_path", re.compile(r"(?i)(?:[\\/]+Users[\\/]+Public[\\/]+|[\\/]+AppData[\\/]+Local[\\/]+Temp[\\/]+|[\\/]+ProgramData[\\/]+|[\\/]+Windows[\\/]+Temp[\\/]+|%TEMP%[\\/]+|%LOCALAPPDATA%[\\/]+)")),
+    ("lsass_credential_dump", re.compile(r"(?i)(?:procdump(?:64)?(?:\.exe)?\b.*\blsass|rundll32(?:\.exe)?\b.*comsvcs\.dll.*(?:#24|minidump)|sekurlsa::|\bmimikatz\b|\bpypykatz\b|\bnanodump\b|reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b|ntdsutil(?:\.exe)?\b.*\bifm\b|vssadmin(?:\.exe)?\s+create\s+shadow\b)")),
+    ("amsi_bypass", re.compile(r"(?i)\b(?:amsiInitFailed|AmsiUtils|Set-ExecutionPolicy\s+Unrestricted)\b")),
 ]
 
 _PS_ENC_RE = re.compile(
-    r"(?i)(?:^|\s)-(?:e|en|enc|enco|encodedcommand)\s+[\"']?([A-Za-z0-9+/]{8,}={0,2})[\"']?"
+    r"(?i)(?:^|\s)[-/](?:e|en|enc|enco|encodedcommand)\s+[\"']?([A-Za-z0-9+/]{8,}={0,2})[\"']?"
 )
 _CARET_ESCAPE_RE = re.compile(r"\^([A-Za-z0-9_.:/\\-])")
 _PS_BACKTICK_RE = re.compile(r"`([A-Za-z_])")
@@ -51,10 +53,14 @@ def normalize_obfuscated_command(command_line: Optional[str]) -> str:
 
 
 def decode_encoded_powershell(command_line: Optional[str], _depth: int = 0) -> Optional[str]:
-    """Safely decode PowerShell -EncodedCommand base64 payloads offline with secret/IP scrubbing."""
+    """Safely decode PowerShell -EncodedCommand (even if caret/backtick obfuscated) offline with secret/IP scrubbing."""
     if not command_line or _depth > 2:
         return None
     m = _PS_ENC_RE.search(command_line)
+    if not m:
+        deobf = normalize_obfuscated_command(command_line)
+        if deobf and deobf != command_line:
+            m = _PS_ENC_RE.search(deobf)
     if not m:
         return None
     b64 = m.group(1)
@@ -136,7 +142,7 @@ def audit_persistence_records(entries: Iterable[Dict[str, Any]]) -> Dict[str, An
 
         severity = (
             "HIGH"
-            if any(k in "|".join(reasons) for k in ("encoded_powershell", "defender_tamper", "lolbin", "dynamic_eval", "lsass_credential_dump"))
+            if any(k in "|".join(reasons) for k in ("encoded_powershell", "defender_tamper", "wmi_persistence", "lolbin", "dynamic_eval", "lsass_credential_dump"))
             else ("MEDIUM" if flagged else "INFO")
         )
         if flagged:
@@ -220,9 +226,12 @@ def scan_startup_persistence(timeout: int = 15, runner=None) -> Dict[str, Any]:
 
 def audit_persistence_file(file_path: str) -> Dict[str, Any]:
     """Load an exported JSON persistence artifact file offline and triage entries."""
-    raw_text = Path(file_path).read_text(encoding="utf-8", errors="replace").strip()
+    target = Path(file_path)
+    raw_text = target.read_text(encoding="utf-8", errors="replace").strip()
     if not raw_text:
-        return audit_persistence_records([])
+        report = audit_persistence_records([])
+        report["source_file"] = sanitize_forensic_text(str(target), redact_public_ips=True)
+        return report
     parsed = json.loads(raw_text)
     if isinstance(parsed, dict) and isinstance(parsed.get("entries"), list):
         items = parsed["entries"]
@@ -232,7 +241,9 @@ def audit_persistence_file(file_path: str) -> Dict[str, Any]:
         items = [parsed]
     else:
         items = []
-    return audit_persistence_records(items)
+    report = audit_persistence_records(items)
+    report["source_file"] = sanitize_forensic_text(str(target), redact_public_ips=True)
+    return report
 
 
 def scan_active_processes(limit: int = 15, timeout: int = 15) -> List[Dict[str, Any]]:

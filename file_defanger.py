@@ -9,8 +9,8 @@ from typing import Dict, List
 
 _SCHEME_RE = re.compile(r"\b(https?)(://)", re.IGNORECASE)
 _FTP_RE = re.compile(r"\b(ftp)(://)", re.IGNORECASE)
-_WIN_URI_SCHEME_RE = re.compile(r"\b(ms-appinstaller|ms-msdt|vbscript|data)(:(?://)?)", re.IGNORECASE)
-_URL_RE = re.compile(r"\b(?:https?|ftp|ms-appinstaller)://[^\s'\"<>]+", re.IGNORECASE)
+_WIN_URI_SCHEME_RE = re.compile(r"\b(ms-appinstaller|ms-msdt|search-ms|smb|javascript|vbscript|data)(:(?://)?)", re.IGNORECASE)
+_URL_RE = re.compile(r"\b(?:https?|ftp|smb|ms-appinstaller)://[^\s'\"<>]+", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 _IPV6_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9:.])"
@@ -36,18 +36,21 @@ _BEARER_RE = re.compile(
     r"[A-Za-z0-9._\-~+/=]+"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)((?:--|\b)(?:password|passwd|pwd|client_secret|access_token|auth_token|token|secret|x-goog-api-key|x-api-key|api[_-]?key|apikey|auth)[\"']?\s*[:=]\s*[\"']?)"
+    r"(?i)((?:--|\b)(?:password|passwd|pwd|client_secret|secret_key|access_token|refresh_token|auth_token|token|secret|x-goog-api-key|x-api-key|api[_-]?key|apikey|auth)[\"']?\s*[:=]\s*[\"']?)"
     r"(?!\[REDACTED\b)([^\s,;'\"]+)"
 )
 _TOKEN_PREFIX_RE = re.compile(
-    r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|"
-    r"pplx-[A-Za-z0-9_-]{16,}|nvapi-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
-    r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{16,}|hf_[A-Za-z0-9]{12,}|"
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|"
+    r"pplx-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
+    r"AQ\.[A-Za-z0-9_-]{12,}|SG\.[A-Za-z0-9._-]{12,}|hf_[A-Za-z0-9]{12,}|"
     r"gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
-    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"
 )
 _WIN_USER_PATH_RE = re.compile(
-    r"(?i)([A-Z]:[\\/]+Users[\\/]+)(?!(?:Public|All\s+Users|Default(?:\s+User)?|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)"
+    r"(?i)([A-Z]:[\\/]+Users[\\/]+)(?!(?:Public|All\s+Users|Default(?:\s+User)?|\[REDACTED-USER\])(?:[\\/]|$))([^\\/:*?\"<>|\r\n;']+)"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!\[REDACTED-USER\])([^/\s\\:*?\"<>|\r\n]+)"
 )
 
 
@@ -65,7 +68,7 @@ def refang_indicator(text: str) -> str:
     """Restores defanged indicators back to original state."""
     text = re.sub(r"\bhxxps?://", lambda m: m.group(0).lower().replace("hxxp", "http"), text, flags=re.IGNORECASE)
     text = re.sub(r"\bfxp://", "ftp://", text, flags=re.IGNORECASE)
-    text = re.sub(r"\b(ms-appinstaller|ms-msdt|vbscript|data)\[(://|:)\]", r"\1\2", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(ms-appinstaller|ms-msdt|search-ms|smb|javascript|vbscript|data)\[(://|:)\]", r"\1\2", text, flags=re.IGNORECASE)
     text = text.replace("[.]", ".")
     text = text.replace("[at]", "@")
     return text
@@ -117,7 +120,10 @@ def is_local_ip(ip_str: str) -> bool:
     if isinstance(addr, ipaddress.IPv6Address):
         mapped = addr.ipv4_mapped
         if mapped is not None:
-            return any(mapped in net for net in _LOCAL_IPV4_NETS)
+            addr = mapped
+    if addr.is_unspecified:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address):
         return any(addr in net for net in _LOCAL_IPV6_NETS)
     return any(addr in net for net in _LOCAL_IPV4_NETS)
 
@@ -145,6 +151,7 @@ def sanitize_forensic_text(text: str, redact_public_ips: bool = True) -> str:
     cleaned = _SECRET_KV_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
     if redact_public_ips:
         cleaned = _IPV6_CANDIDATE_RE.sub(_redact_public_ipv6, cleaned)
         cleaned = _IPV4_RE.sub(_redact_public_ip, cleaned)

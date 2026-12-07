@@ -628,6 +628,176 @@ def test_hardening_lsass_ppl_and_wdigest_advisories():
     assert any("UseLogonCredential=0" in r for r in audited["recommendations"])
 
 
+def test_cycle199_privacy_wmi_defender_events_and_tamper_hardening(tmp_path):
+    from file_defanger import is_local_ip, sanitize_forensic_text
+    from process_sentinel import analyze_command_line, audit_persistence_records
+    from event_auditor import analyze_security_events, audit_event_file
+    from system_hardening import audit_host_defense, evaluate_defense_posture
+
+    assert is_local_ip("0.0.0.0") is True
+    assert is_local_ip("::") is True
+    raw = (
+        "linux=/home/abdelrahman/.ssh/id_rsa bind=0.0.0.0 bind6=:: peer=198.51.100.77 "
+        "refresh_token=rt_val secret_key=skey_val "
+        "sk-live-AbCdEf123456 gsk_AbCdEf123456 pplx-AbCdEf123456 AIzaAbCdEf1234567890"
+    )
+    once = sanitize_forensic_text(raw, redact_public_ips=True)
+    assert once == sanitize_forensic_text(once, redact_public_ips=True)
+    assert "/home/[REDACTED-USER]/.ssh/id_rsa" in once
+    assert "0.0.0.0" in once and "::" in once
+    assert "[REDACTED-IP]" in once
+    for leaked in ("abdelrahman", "198.51.100.77", "rt_val", "skey_val", "sk-live-AbCdEf123456", "gsk_AbCdEf123456", "pplx-AbCdEf123456", "AIzaAbCdEf1234567890"):
+        assert leaked not in once
+
+    f_wmi, r_wmi = analyze_command_line("powershell New-CimInstance __EventFilter CommandLineEventConsumer")
+    assert f_wmi is True and "wmi_persistence" in r_wmi
+    f_tamper, r_tamper = analyze_command_line("wevtutil cl Security & netsh advfirewall set allprofiles state off")
+    assert f_tamper is True and "defender_tamper" in r_tamper
+    f_ntds, r_ntds = analyze_command_line("ntdsutil.exe 'ac i ntds' 'ifm' 'create full C:\\Temp\\ntds'")
+    assert f_ntds is True and "lsass_credential_dump" in r_ntds
+
+    pers = audit_persistence_records([
+        {"Name": "EvilWmi", "Location": "WMI", "Command": "New-CimInstance __FilterToConsumerBinding"},
+    ])
+    assert pers["entries"][0]["Severity"] == "HIGH"
+
+    ev_report = analyze_security_events([
+        {"Id": 5001, "Message": "Defender real-time protection disabled"},
+        {"Id": 1116, "Message": "Detected threat Trojan:Win32/Test"},
+        {"Id": 4728, "Message": "User added to Domain Admins"},
+    ])
+    assert ev_report["severity_counts"]["CRITICAL"] == 1
+    assert ev_report["severity_counts"]["HIGH"] == 2
+
+    ev_file = tmp_path / "ir_events.json"
+    ev_file.write_text(json.dumps([{"Id": 5001, "Message": "Disabled"}]), encoding="utf-8")
+    loaded = audit_event_file(str(ev_file))
+    assert "abdelrahman" not in loaded["source_file"].lower()
+    assert "[REDACTED-USER]" in loaded["source_file"] or "Users" not in loaded["source_file"]
+
+    posture = evaluate_defense_posture({
+        "AntivirusEnabled": True,
+        "RealTimeProtection": True,
+        "SignatureAgeDays": 0,
+        "FirewallDomain": True,
+        "FirewallPrivate": True,
+        "FirewallPublic": True,
+        "TamperProtection": False,
+        "PowerShellScriptBlockLogging": False,
+    })
+    joined_recs = "\n".join(posture["recommendations"])
+    assert "IsTamperProtected" in joined_recs
+    assert "4104" in joined_recs
+
+    mock_json = json.dumps({
+        "AntivirusEnabled": True,
+        "RealTimeProtection": True,
+        "TamperProtection": False,
+        "PowerShellScriptBlockLogging": False,
+        "SignatureAgeDays": 0,
+        "FirewallDomain": True,
+        "FirewallPrivate": True,
+        "FirewallPublic": True,
+    })
+    audited_new = audit_host_defense(runner=lambda *a, **kw: mock_json)
+    assert any("IsTamperProtected" in r for r in audited_new["recommendations"])
+
+
+def test_cycle218_smb_searchms_defang_obfuscated_enc_amsi_markdown_and_event_merge(tmp_path, monkeypatch):
+    import base64
+    import main
+    from event_auditor import audit_system_events
+    from file_defanger import defang_indicator, extract_iocs, refang_indicator, sanitize_forensic_text
+    from process_sentinel import analyze_command_line, audit_persistence_file, decode_encoded_powershell
+    from system_hardening import audit_host_defense
+
+    # 1. file_defanger: search-ms / smb / javascript defang+refang, smb IOC extraction, semicolon user path, 12+ AQ/SG tokens
+    phish = "Open search-ms:displayname=Docs&crumb=location:\\\\evil.example\\share or smb://user:Pass1@198.51.100.9/c$"
+    defanged = defang_indicator(phish)
+    assert "search-ms[:]" in defanged
+    assert "smb[://]" in defanged
+    assert refang_indicator(defanged) == phish
+    iocs = extract_iocs("smb://alice:Secret9@198.51.100.9/share/payload.exe", defang=True)
+    assert iocs["urls"] == ["smb[://][REDACTED][at]198[.]51[.]100[.]9/share/payload[.]exe"]
+
+    semi = sanitize_forensic_text(r"path=C:\Users\abdelrahman;next=ok AQ.AbCdEf123456 SG.AbCdEf123456")
+    assert semi == r"path=C:\Users\[REDACTED-USER];next=ok [REDACTED] [REDACTED]"
+
+    # 2. process_sentinel: obfuscated -e^n^c decode, ordinal comsvcs #24 dump, AMSI bypass, forward-slash staging & source_file
+    b64_cmd = base64.b64encode("Write-Host 'stage'".encode("utf-16-le")).decode("ascii")
+    assert "Write-Host 'stage'" in (decode_encoded_powershell(f"powershell -e^n^c {b64_cmd}") or "")
+    f_ord, r_ord = analyze_command_line(r"rundll32.exe comsvcs.dll,#24 612 C:/Windows/Temp/out.dmp full")
+    assert f_ord is True
+    assert "lsass_credential_dump" in r_ord
+    assert "suspicious_staging_path" in r_ord
+    f_amsi, r_amsi = analyze_command_line("powershell [Ref].Assembly.GetType('AmsiUtils') amsiInitFailed")
+    assert f_amsi is True and "amsi_bypass" in r_amsi
+
+    pers_file = tmp_path / "pers_abdelrahman.json"
+    pers_file.write_text(json.dumps([{"Name": "T1", "Location": "Run", "Command": "notepad.exe"}]), encoding="utf-8")
+    loaded_pers = audit_persistence_file(str(pers_file))
+    assert "source_file" in loaded_pers
+
+    # 3. system_hardening: Smb1Enabled=True advisory & invalid timeout fallback
+    smb_json = json.dumps({
+        "AntivirusEnabled": True,
+        "RealTimeProtection": True,
+        "SignatureAgeDays": 0,
+        "FirewallDomain": True,
+        "FirewallPrivate": True,
+        "FirewallPublic": True,
+        "Smb1Enabled": True,
+    })
+    smb_audit = audit_host_defense(timeout="bad", runner=lambda *a, **kw: smb_json)
+    assert smb_audit["audit_status"] == "ok"
+    assert any("SMBv1" in r for r in smb_audit["recommendations"])
+
+    # 4. event_auditor: audit_system_events merges ir_events AND failed_logons rather than dropping failed_logons
+    import event_auditor
+    monkeypatch.setattr(
+        event_auditor,
+        "get_critical_ir_events",
+        lambda **_kw: [{"Id": 7045, "TimeCreated": "2026-12-07 09:00:00", "Message": "Service created"}],
+    )
+    monkeypatch.setattr(
+        event_auditor,
+        "get_recent_failed_logons",
+        lambda _m: [{"Id": 4625, "TimeCreated": f"2026-12-07 09:00:0{i}", "Message": f"Logon fail #{i}"} for i in range(5)],
+    )
+    sys_ev = audit_system_events()
+    assert sys_ev["recent_failed_logons_count"] == 5
+    assert sys_ev["ir_triage"]["failed_logon_count"] == 5
+    assert any("Brute-Force Logon Spike" in a["title"] for a in sys_ev["ir_triage"]["alerts"])
+    monkeypatch.undo()
+
+    # 5. main.py: Markdown injection/code-fence defense + redacted CLI stderr paths
+    md = main.format_forensic_markdown(
+        "Title\n# Injected",
+        {
+            "flagged": True,
+            "reasons": ["bad`reason\n# H1"],
+            "command_line": "cmd\n## Inject",
+            "decoded_payload": "echo hi\n```\n# EscapedFence",
+            "iocs": {},
+        },
+    )
+    assert "\n# Injected" not in md
+    assert "\n## Inject" not in md
+    assert "\n# H1" not in md
+    assert "'''\n# EscapedFence" in md
+
+    err_proc = subprocess.run(
+        [sys.executable, str(ROOT / "main.py"), "--analyze-events", r"C:\Users\abdelrahman\missing_events.json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+    assert err_proc.returncode == 1
+    assert "abdelrahman" not in err_proc.stderr
+    assert "[REDACTED-USER]" in err_proc.stderr
+
+
 
 
 

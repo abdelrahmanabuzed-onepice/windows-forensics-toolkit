@@ -31,6 +31,26 @@ CRITICAL_EVENT_CATALOG: Dict[int, Dict[str, str]] = {
         "severity": "HIGH",
         "title": "Member Added to Security-Enabled Local Group",
     },
+    4728: {
+        "category": "Privilege Escalation",
+        "severity": "HIGH",
+        "title": "Member Added to Security-Enabled Global Group",
+    },
+    5001: {
+        "category": "Defense Tampering",
+        "severity": "CRITICAL",
+        "title": "Microsoft Defender Real-Time Protection Disabled",
+    },
+    5007: {
+        "category": "Defense Tampering",
+        "severity": "HIGH",
+        "title": "Microsoft Defender Configuration Changed",
+    },
+    1116: {
+        "category": "Malware Detection",
+        "severity": "HIGH",
+        "title": "Microsoft Defender Detected Malware or Threat",
+    },
     4698: {
         "category": "Persistence",
         "severity": "MEDIUM",
@@ -51,6 +71,11 @@ CRITICAL_EVENT_CATALOG: Dict[int, Dict[str, str]] = {
         "severity": "MEDIUM",
         "title": "Local User Account Created",
     },
+    4724: {
+        "category": "Account Manipulation",
+        "severity": "MEDIUM",
+        "title": "Password Reset Attempted on Account",
+    },
     4625: {
         "category": "Credential Access",
         "severity": "MEDIUM",
@@ -60,6 +85,11 @@ CRITICAL_EVENT_CATALOG: Dict[int, Dict[str, str]] = {
         "category": "Execution",
         "severity": "MEDIUM",
         "title": "PowerShell Script Block Execution",
+    },
+    4688: {
+        "category": "Execution",
+        "severity": "INFO",
+        "title": "New Process Created",
     },
     4672: {
         "category": "Privilege Access",
@@ -121,7 +151,11 @@ def analyze_security_events(
     brute_force_threshold: int = 5,
 ) -> Dict[str, Any]:
     """Classify Windows event records into prioritized IR alerts with secret/IP redaction."""
-    threshold = max(2, int(brute_force_threshold))
+    try:
+        raw_thresh = 5 if isinstance(brute_force_threshold, bool) else int(brute_force_threshold)
+    except (TypeError, ValueError):
+        raw_thresh = 5
+    threshold = max(2, raw_thresh)
     severity_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
     categories: Dict[str, int] = {}
     alerts: List[Dict[str, Any]] = []
@@ -154,7 +188,7 @@ def analyze_security_events(
         severity_counts[severity] = severity_counts.get(severity, 0) + 1
         categories[category] = categories.get(category, 0) + 1
 
-        if severity in ("CRITICAL", "HIGH") or event_id in (7045, 4698, 4697, 4720, 4625, 4104):
+        if severity in ("CRITICAL", "HIGH") or event_id in (7045, 4698, 4697, 4720, 4724, 4625, 4104):
             alert: Dict[str, Any] = {
                 "event_id": event_id,
                 "timestamp": timestamp,
@@ -235,7 +269,7 @@ def audit_event_file(file_path: str, brute_force_threshold: int = 5) -> Dict[str
     content = target.read_text(encoding="utf-8", errors="replace")
     records = _parse_event_file_text(content)
     report = analyze_security_events(records, brute_force_threshold=brute_force_threshold)
-    report["source_file"] = str(target)
+    report["source_file"] = sanitize_forensic_text(str(target), redact_public_ips=True)
     return report
 
 
@@ -325,7 +359,19 @@ def audit_system_events(max_events: int = 5) -> Dict[str, Any]:
     """Runs high-level event log telemetry checks and IR triage."""
     failed_logons = get_recent_failed_logons(max_events)
     ir_events = get_critical_ir_events(max_events=max(clamp_event_limit(max_events), 15))
-    triage = analyze_security_events(ir_events or failed_logons)
+    merged_events: List[Dict[str, Any]] = list(ir_events)
+    seen_keys = {
+        (_coerce_event_id(ev), str(ev.get("TimeCreated") or ev.get("timestamp") or ""), str(ev.get("Message") or ""))
+        for ev in merged_events
+        if isinstance(ev, dict)
+    }
+    for ev in failed_logons:
+        if isinstance(ev, dict):
+            key = (_coerce_event_id(ev), str(ev.get("TimeCreated") or ev.get("timestamp") or ""), str(ev.get("Message") or ""))
+            if key not in seen_keys:
+                merged_events.append(ev)
+                seen_keys.add(key)
+    triage = analyze_security_events(merged_events)
     return {
         "status": "COMPLETED",
         "recent_failed_logons_count": len(failed_logons),

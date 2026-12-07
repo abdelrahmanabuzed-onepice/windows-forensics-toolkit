@@ -21,10 +21,16 @@ from process_sentinel import (
 from system_hardening import audit_host_defense
 
 
+def _md_safe(value: Any, redact_ips: bool = True) -> str:
+    """Sanitize and redact text for safe inline Markdown output (blocks CRLF/heading/backtick injection)."""
+    cleaned = sanitize_forensic_text(str(value if value is not None else ""), redact_public_ips=redact_ips)
+    return cleaned.replace("\r", " ").replace("\n", " ").replace("`", "'").strip()
+
+
 def format_forensic_markdown(title: str, payload: Dict[str, Any]) -> str:
-    """Render structured IR triage, command, IOC, or host defense payloads as Markdown."""
+    """Render structured IR triage, command, IOC, or host defense payloads as injection-safe Markdown."""
     lines = [
-        f"# {title}",
+        f"# {_md_safe(title)}",
         f"- Generated: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`",
         "",
     ]
@@ -33,45 +39,46 @@ def format_forensic_markdown(title: str, payload: Dict[str, Any]) -> str:
         lines.append("## Extracted IOCs (Defanged)")
         for key in ("urls", "ipv4", "emails", "sha256"):
             items = payload.get(key) or []
-            lines.append(f"- **{key}**: {len(items)}")
+            lines.append(f"- **{_md_safe(key, redact_ips=False)}**: {len(items)}")
             for item in items[:50]:
-                lines.append(f"  - `{sanitize_forensic_text(str(item), redact_public_ips=False)}`")
+                lines.append(f"  - `{_md_safe(item, redact_ips=False)}`")
         lines.append("")
 
     if "flagged" in payload and "command_line" in payload:
         lines.append("## Command Line Analysis")
-        lines.append(f"- **Flagged**: `{payload.get('flagged')}`")
-        lines.append(f"- **Reasons**: `{', '.join(payload.get('reasons') or ['None'])}`")
-        lines.append(f"- **Command Line**: `{payload.get('command_line') or ''}`")
+        lines.append(f"- **Flagged**: `{_md_safe(payload.get('flagged'))}`")
+        lines.append(f"- **Reasons**: `{', '.join(_md_safe(r) for r in (payload.get('reasons') or ['None']))}`")
+        lines.append(f"- **Command Line**: `{_md_safe(payload.get('command_line') or '')}`")
         if payload.get("decoded_payload"):
+            safe_block = sanitize_forensic_text(str(payload["decoded_payload"]), redact_public_ips=True).replace("```", "'''")
             lines.append("- **Decoded Payload**:")
             lines.append("```text")
-            lines.append(str(payload["decoded_payload"]))
+            lines.append(safe_block)
             lines.append("```")
         nested_iocs = payload.get("iocs") or {}
         if any(nested_iocs.values()):
             lines.append("- **Nested IOCs**:")
             for k, vals in nested_iocs.items():
                 if vals:
-                    lines.append(f"  - **{k}**: {', '.join(f'`{v}`' for v in vals[:20])}")
+                    lines.append(f"  - **{_md_safe(k, redact_ips=False)}**: {', '.join(f'`{_md_safe(v, redact_ips=False)}`' for v in vals[:20])}")
         lines.append("")
 
     if "severity_counts" in payload and "alerts" in payload:
         lines.append("## Event Triage Summary")
         lines.append(
-            f"- **Total Events**: `{payload.get('total_events', 0)}` | "
-            f"**Failed Logons**: `{payload.get('failed_logon_count', 0)}`"
+            f"- **Total Events**: `{_md_safe(payload.get('total_events', 0))}` | "
+            f"**Failed Logons**: `{_md_safe(payload.get('failed_logon_count', 0))}`"
         )
         counts = payload.get("severity_counts") or {}
-        lines.append("- **Severities**: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+        lines.append("- **Severities**: " + ", ".join(f"{_md_safe(k)}={_md_safe(v)}" for k, v in counts.items()))
         alerts = payload.get("alerts") or []
         if alerts:
             lines.append("")
             lines.append("### Prioritized Alerts")
             for alert in alerts[:30]:
                 lines.append(
-                    f"- **[{alert.get('severity')}] Event {alert.get('event_id')} — {alert.get('title')}**: "
-                    f"{sanitize_forensic_text(str(alert.get('message') or ''), redact_public_ips=True)}"
+                    f"- **[{_md_safe(alert.get('severity'))}] Event {_md_safe(alert.get('event_id'))} — {_md_safe(alert.get('title'))}**: "
+                    f"{_md_safe(alert.get('message') or '')}"
                 )
         lines.append("")
 
@@ -79,11 +86,11 @@ def format_forensic_markdown(title: str, payload: Dict[str, Any]) -> str:
         defense = payload["host_defense"]
         lines.append("## Host Defense Posture")
         lines.append(
-            f"- **Score**: `{defense.get('hardening_score', 0)}/100` "
-            f"(Grade `{defense.get('hardening_grade', 'F')}`)"
+            f"- **Score**: `{_md_safe(defense.get('hardening_score', 0))}/100` "
+            f"(Grade `{_md_safe(defense.get('hardening_grade', 'F'))}`)"
         )
         for rec in defense.get("recommendations") or []:
-            lines.append(f"- Recommendation: {rec}")
+            lines.append(f"- Recommendation: {_md_safe(rec)}")
         lines.append("")
 
     if "processes" in payload:
@@ -92,7 +99,7 @@ def format_forensic_markdown(title: str, payload: Dict[str, Any]) -> str:
         lines.append(f"- **Scanned**: `{len(payload['processes'])}` | **Flagged**: `{len(flagged_procs)}`")
         for proc in flagged_procs[:20]:
             lines.append(
-                f"  - PID `{proc.get('PID')}` `{proc.get('Name')}`: `{', '.join(proc.get('Reasons') or [])}`"
+                f"  - PID `{_md_safe(proc.get('PID'))}` `{_md_safe(proc.get('Name'))}`: `{', '.join(_md_safe(r) for r in (proc.get('Reasons') or []))}`"
             )
         lines.append("")
 
@@ -102,13 +109,13 @@ def format_forensic_markdown(title: str, payload: Dict[str, Any]) -> str:
         flagged_pers = [e for e in entries if e.get("Flagged")]
         lines.append("## Startup & Scheduled Task Persistence")
         lines.append(
-            f"- **Total Entries**: `{pers.get('total_entries', len(entries))}` | "
-            f"**Flagged**: `{pers.get('flagged_count', len(flagged_pers))}`"
+            f"- **Total Entries**: `{_md_safe(pers.get('total_entries', len(entries)))}` | "
+            f"**Flagged**: `{_md_safe(pers.get('flagged_count', len(flagged_pers)))}`"
         )
         for item in flagged_pers[:25]:
             lines.append(
-                f"  - **[{item.get('Severity')}] {item.get('Name')}** (`{item.get('Location')}`): "
-                f"`{', '.join(item.get('Reasons') or [])}` — `{item.get('Command')}`"
+                f"  - **[{_md_safe(item.get('Severity'))}] {_md_safe(item.get('Name'))}** (`{_md_safe(item.get('Location'))}`): "
+                f"`{', '.join(_md_safe(r) for r in (item.get('Reasons') or []))}` — `{_md_safe(item.get('Command'))}`"
             )
         lines.append("")
 
@@ -119,6 +126,9 @@ def _write_output_file(out_path: Optional[str], content: str) -> bool:
     """Safely write text output, creating missing parent directories."""
     if not out_path:
         return True
+    if "\x00" in out_path:
+        print(sanitize_forensic_text(f"Invalid output path: '{out_path}'", redact_public_ips=True), file=sys.stderr)
+        return False
     try:
         dest = Path(out_path)
         if dest.parent and str(dest.parent) not in ("", "."):
@@ -127,7 +137,7 @@ def _write_output_file(out_path: Optional[str], content: str) -> bool:
         return True
     except OSError as exc:
         print(
-            f"Error writing output '{out_path}': {sanitize_forensic_text(str(exc), redact_public_ips=True)}",
+            sanitize_forensic_text(f"Error writing output '{out_path}': {exc}", redact_public_ips=True),
             file=sys.stderr,
         )
         return False
@@ -199,7 +209,7 @@ def main() -> int:
             with open(args.extract_file, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
         except OSError as exc:
-            print(f"Error reading file '{args.extract_file}': {sanitize_forensic_text(str(exc), redact_public_ips=True)}", file=sys.stderr)
+            print(sanitize_forensic_text(f"Error reading file '{args.file if hasattr(args, 'file') else args.extract_file}': {exc}", redact_public_ips=True), file=sys.stderr)
             return 1
         iocs = extract_iocs(content, defang=True)
         return _emit_structured("File IOC Extraction Report", iocs)
@@ -208,7 +218,7 @@ def main() -> int:
         try:
             event_report = audit_event_file(args.analyze_events)
         except OSError as exc:
-            print(f"Error reading event file '{args.analyze_events}': {sanitize_forensic_text(str(exc), redact_public_ips=True)}", file=sys.stderr)
+            print(sanitize_forensic_text(f"Error reading event file '{args.analyze_events}': {exc}", redact_public_ips=True), file=sys.stderr)
             return 1
         return _emit_structured("Windows Event Log Triage Report", event_report)
 
@@ -216,7 +226,7 @@ def main() -> int:
         try:
             pers_report = audit_persistence_file(args.analyze_persistence)
         except (OSError, json.JSONDecodeError) as exc:
-            print(f"Error reading persistence file '{args.analyze_persistence}': {sanitize_forensic_text(str(exc), redact_public_ips=True)}", file=sys.stderr)
+            print(sanitize_forensic_text(f"Error reading persistence file '{args.analyze_persistence}': {exc}", redact_public_ips=True), file=sys.stderr)
             return 1
         return _emit_structured("Startup Persistence Triage Report", pers_report)
 
