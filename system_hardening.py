@@ -5,6 +5,7 @@ Read-only audit — never modifies firewall, Defender, or registry state.
 """
 
 import json
+import math
 import subprocess
 from typing import Any, Dict, List
 
@@ -16,6 +17,8 @@ def evaluate_defense_posture(details: Dict[str, Any]) -> Dict[str, Any]:
 
     Avoids the Python truthiness pitfall where strings like 'Unknown' evaluate to True.
     """
+    if not isinstance(details, dict):
+        return _unavailable_defense_report("Defense telemetry details must be a dict mapping.")
     av_enabled = details.get("AntivirusEnabled") is True
     rtp_enabled = details.get("RealTimeProtection") is True
     fw_domain = details.get("FirewallDomain") is True
@@ -23,7 +26,12 @@ def evaluate_defense_posture(details: Dict[str, Any]) -> Dict[str, Any]:
     fw_public = details.get("FirewallPublic") is True
 
     sig_age = details.get("SignatureAgeDays")
-    sig_fresh = isinstance(sig_age, (int, float)) and not isinstance(sig_age, bool) and 0 <= sig_age <= 7
+    sig_fresh = (
+        isinstance(sig_age, (int, float))
+        and not isinstance(sig_age, bool)
+        and math.isfinite(sig_age)
+        and 0 <= sig_age <= 7
+    )
 
     score = 0
     if av_enabled:
@@ -71,11 +79,17 @@ def evaluate_defense_posture(details: Dict[str, Any]) -> Dict[str, Any]:
         recommendations.append("Enable PowerShell Script Block Logging (Event ID 4104) for command forensics visibility.")
     if details.get("Smb1Enabled") is True:
         recommendations.append("Disable legacy SMBv1 protocol (Set-SmbServerConfiguration -EnableSMB1Protocol $false) to mitigate EternalBlue-class lateral movement.")
+    if details.get("NetworkProtectionEnabled") is False:
+        recommendations.append("Enable Microsoft Defender Network Protection (Set-MpPreference -EnableNetworkProtection Enabled) to block outbound malicious C2/phishing connections.")
+    if details.get("PuaProtection") is False:
+        recommendations.append("Enable Microsoft Defender Potentially Unwanted Application blocking (Set-MpPreference -PUAProtection Enabled).")
+    if details.get("CredentialGuard") is False:
+        recommendations.append("Enable Windows Defender Credential Guard (LsaCfgFlags=1) to isolate NTLM and Kerberos credentials in VBS.")
 
     return {
         "audit_status": "ok",
         "defender_active": rtp_enabled,
-        "firewall_all_active": fw_public and fw_private,
+        "firewall_all_active": fw_domain and fw_private and fw_public,
         "signature_fresh": sig_fresh,
         "hardening_score": score,
         "hardening_grade": grade,
@@ -103,10 +117,14 @@ def _unavailable_defense_report(reason: str) -> Dict[str, Any]:
 
 def audit_host_defense(timeout: int = 15, runner=None) -> Dict[str, Any]:
     """Audits Windows Defender and Firewall defense states (read-only)."""
-    try:
-        safe_timeout = max(1, min(int(timeout), 120))
-    except (TypeError, ValueError, OverflowError):
+    if isinstance(timeout, bool):
         safe_timeout = 15
+    else:
+        try:
+            raw_t = float(timeout)
+            safe_timeout = max(1, min(int(raw_t), 120)) if math.isfinite(raw_t) else 15
+        except (TypeError, ValueError, OverflowError):
+            safe_timeout = 15
     ps_cmd = """
     $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
     $mpPref = Get-MpPreference -ErrorAction SilentlyContinue
@@ -114,6 +132,7 @@ def audit_host_defense(timeout: int = 15, runner=None) -> Dict[str, Any]:
     $uacKey = Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name EnableLUA -ErrorAction SilentlyContinue
     $lsaKey = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa' -Name RunAsPPL -ErrorAction SilentlyContinue
     $wdigestKey = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\SecurityProviders\\WDigest' -Name UseLogonCredential -ErrorAction SilentlyContinue
+    $lsaCfgKey = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa' -Name LsaCfgFlags -ErrorAction SilentlyContinue
     $psLogKey = Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging' -Name EnableScriptBlockLogging -ErrorAction SilentlyContinue
     $smbCfg = Get-SmbServerConfiguration -ErrorAction SilentlyContinue
 
@@ -131,6 +150,9 @@ def audit_host_defense(timeout: int = 15, runner=None) -> Dict[str, Any]:
         WDigestUseLogonCredential = if ($null -ne $wdigestKey -and $null -ne $wdigestKey.UseLogonCredential) { [int]$wdigestKey.UseLogonCredential } else { $null }
         PowerShellScriptBlockLogging = if ($null -ne $psLogKey -and $null -ne $psLogKey.EnableScriptBlockLogging) { [bool]($psLogKey.EnableScriptBlockLogging -eq 1) } else { $null }
         Smb1Enabled = if ($smbCfg -and $null -ne $smbCfg.EnableSMB1Protocol) { [bool]$smbCfg.EnableSMB1Protocol } else { $null }
+        NetworkProtectionEnabled = if ($mpPref -and $null -ne $mpPref.EnableNetworkProtection) { [bool]($mpPref.EnableNetworkProtection -eq 1) } else { $null }
+        PuaProtection = if ($mpPref -and $null -ne $mpPref.PUAProtection) { [bool]($mpPref.PUAProtection -eq 1) } else { $null }
+        CredentialGuard = if ($null -ne $lsaCfgKey -and $null -ne $lsaCfgKey.LsaCfgFlags) { [bool]($lsaCfgKey.LsaCfgFlags -ge 1) } else { $null }
     } | ConvertTo-Json -Compress
     """
     exec_fn = runner or subprocess.check_output
@@ -143,9 +165,10 @@ def audit_host_defense(timeout: int = 15, runner=None) -> Dict[str, Any]:
             stderr=subprocess.DEVNULL,
             timeout=safe_timeout,
         )
-        if not out or not out.strip():
+        cleaned_out = (out or "").lstrip("\ufeff").strip()
+        if not cleaned_out:
             return _unavailable_defense_report("Empty defense telemetry response from PowerShell.")
-        data = json.loads(out)
+        data = json.loads(cleaned_out)
         if not isinstance(data, dict):
             return _unavailable_defense_report("Unexpected non-object telemetry payload.")
         core_keys = ("AntivirusEnabled", "RealTimeProtection", "FirewallDomain", "FirewallPrivate", "FirewallPublic")
